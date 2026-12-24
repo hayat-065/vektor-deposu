@@ -9,7 +9,7 @@
 //	go run ./go          # io.ReadFull ile doğru okuma
 //	go run ./go tekread  # YANLIŞ: tek Read — kaç bayt geldiğine bakınız
 //	go run ./go oldur    # SIGKILL + Wait
-//	go build -o ebeveyn-go ./go && strace -f -e trace=pipe2,clone3,execve,pidfd_send_signal,waitid ./ebeveyn-go
+//	go build -o ebeveyn-go ./go && strace -f -e trace=pipe2,clone,execve,pidfd_send_signal,waitid ./ebeveyn-go
 package main
 
 import (
@@ -32,7 +32,7 @@ func main() {
 	cmd := exec.Command("./cocuk")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinOku, stdoutYaz, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL} // ebeveyn ölürse çocuk da ölsün
-	if err := cmd.Start(); err != nil {                                // → clone3 + execve
+	if err := cmd.Start(); err != nil {                                // → clone + execve
 		panic(err)
 	}
 	stdinOku.Close() // ebeveyn kullanmadığı uçları kapatır

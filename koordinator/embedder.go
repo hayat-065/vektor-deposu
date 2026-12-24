@@ -77,7 +77,7 @@ func (e *Embedder) baslat() error {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinOku, stdoutYaz, os.Stderr
 	// Koordinatör (ebeveyn) ölürse çekirdek çocuğa SIGKILL göndermektedir (prctl PR_SET_PDEATHSIG).
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	if err := cmd.Start(); err != nil { // → clone3 (CLONE_PIDFD) + execve
+	if err := cmd.Start(); err != nil { // → clone (CLONE_VFORK|CLONE_PIDFD) + execve
 		return fmt.Errorf("embedder başlatılamadı (%s): %w", e.komut[0], err)
 	}
 	// Çocuğa verilen uçlar ebeveynde kapatılmaktadır. Kapatılmasaydı, çocuk öldüğünde

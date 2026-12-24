@@ -40,7 +40,7 @@ gösterildiği gibi `Process.Kill` bugün `kill` değil `pidfd_send_signal` ça�
 | `ftruncate`, `fallocate` | Boyut | Kurtarma, önceden yer ayırma | 02 |
 | `mmap`, `munmap`, `mremap`, `madvise`, `msync` | Bellek eşleme | `Ara`, M1 | 03 |
 | `fadvise64`, `getrusage`, `clock_gettime` | Ölçüm | M1, M2, M3, M5 | 03, 05 |
-| `pipe2`, `clone`/`clone3`, `execve`, `dup2`, `kill`/`pidfd_send_signal`, `wait4`/`waitid`, `prctl` | Process | Embedder (hazır) | 04 |
+| `pipe2`, `clone`, `execve`, `dup2`, `kill`/`pidfd_send_signal`, `wait4`/`waitid`, `prctl` | Process | Embedder (hazır) | 04 |
 | `sendfile`, `splice` | Sıfır kopya | Yeniden kopyalama bonusu | 05 |
 | `socket`, `connect`, `accept4`, `epoll_pwait` | Ağ | gRPC ve istemci sunucusu (hazır) | — |
 | `futex` | Eşzamanlılık | `sync.Mutex`, `sync.RWMutex` | — |
@@ -446,18 +446,20 @@ Tek yönlü bir veri kanalı oluşturulmaktadır. Linux'ta pipe'ın varsayılan 
   uçlar her iki süreçte de kapatılmalıdır. Okuyucu kalmamış bir pipe'a yazan süreç `SIGPIPE`
   almakta ya da `EPIPE` hatası görmektedir.
 
-#### `fork` / `clone` / `clone3`
+#### `fork` / `clone`
 
 ```c
 pid_t fork(void);   // glibc'de clone(..., SIGCHLD) ile yapılmaktadır
 ```
 
-**Go:** `exec.Command(...).Start()` · **strace:** C'de `clone`, Go'da `clone3`
+**Go:** `exec.Command(...).Start()` · **strace:** C'de ve Go'da `clone` (bayraklar farklıdır)
 
 Süreç kopyalanarak bir çocuk süreç oluşturulmaktadır. C'de `fork` çocukta `0`, ebeveynde çocuğun
-PID'ini dönmektedir. Go doğrudan `fork` sunmamakta; `Start` metodu `clone3` ile çocuğu oluşturup
-hemen `execve` yapmaktadır. Go 1.23 ve sonrası Linux'ta bu sırada çocuk için bir **pidfd**
-(sürece bağlı dosya tanımlayıcısı) da alınmaktadır.
+PID'ini dönmektedir. Go doğrudan `fork` sunmamakta; `Start` metodu çocuğu
+`clone(CLONE_VM|CLONE_VFORK|CLONE_PIDFD|SIGCHLD)` ile oluşturup hemen `execve` yapmaktadır.
+`CLONE_VM` ile bellek kopyalanmamakta, `CLONE_VFORK` ile ebeveyn `execve`'ye kadar beklemektedir.
+Go 1.23 ve sonrası Linux'ta aynı çağrıda çocuk için bir **pidfd** (sürece bağlı dosya
+tanımlayıcısı) da alınmaktadır (`CLONE_PIDFD`).
 
 #### `execve`
 
@@ -686,8 +688,8 @@ cd 04-pipe-cocuk
 ./ebeveyn oldur                        # zombi (Z) durumunu görünüz
 ./ebeveyn-go tekread                   # YANLIŞ okuma: kaç bayt geldi?
 ./ebeveyn-go
-strace -f -e trace=pipe2,clone,clone3,execve,kill,wait4 ./ebeveyn
-go build -o ebeveyn-go ./go && strace -f -e trace=pipe2,clone3,execve,pidfd_send_signal,waitid ./ebeveyn-go oldur
+strace -f -e trace=pipe2,clone,execve,kill,wait4 ./ebeveyn
+go build -o ebeveyn-go ./go && strace -f -e trace=pipe2,clone,execve,pidfd_send_signal,waitid ./ebeveyn-go oldur
 ```
 
 **Egzersizler**
