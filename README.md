@@ -287,3 +287,43 @@ protoc --go_out=. --go_opt=module=vektordeposu --go-grpc_out=. --go-grpc_opt=mod
 ```
 
 Değişikliğin gerekçesi README'nize yazılmalıdır.
+
+
+
+---
+
+## Görev B1: Shard Koordinasyonu ve Sorgu Yönetimi (`koordinator/yerlesim.go`)
+**Sorumlu:** Hayat Yılmaz
+
+### 1. Mimari ve Dağıtım Tasarımı
+* **Shard Haritası (`toplamShard = 64`):** Gelen her kayıt `id % 64` formülüyle deterministik olarak 64 mantıksal shard'dan birine atanır. Canlı düğümler (`kume.CanliUyeler()`) üzerinden kaydırmalı (round-robin) seçim yapılarak her shard için `R` (varsayılan `2`) farklı düğüm belirlenir. Bu yapı, düğümler arasında ortalamanın $\pm\%20$ sınırı içinde dengeli yük dağılımı sağlar.
+* **Paralel Yazma ve Yedek Düğüm (`Ekle`):** Seçilen `R` düğüme goroutine'lerle eşzamanlı ve 3 saniye zaman aşımıyla gRPC `Kaydet` isteği gönderilir. Düğümlerden biri yanıt vermezse veya hata dönerse listedeki yedek canlı düğümler denenerek `R` kopya tamamlanır. Eşzamanlı aynı `id` ile gelen çift yazma istekleri `islemdekiler` haritası ile engellenir.
+* **Hata Toleranslı Okuma (`Getir`):** Katalogdan ilgili kaydın kopyalarının bulunduğu düğümler alınır; önce `CANLI` durumdaki düğümlere öncelik verilerek her birine 1 saniye zaman aşımıyla sırayla `Getir` isteği atılır. Bir kopya çökse bile diğer kopyadan veri başarıyla döndürülür.
+* **Paralel Arama ve Tekilleştirme (`Sor`):** Kümedeki tüm canlı düğümlere paralel olarak 2 saniye zaman aşımıyla gRPC `Ara` isteği (scatter) gönderilir. Gelen sonuçlar `id` bazında tekilleştirilir, yalnızca katalogda onaylı olan kayıtlar filtrelenir ve `vektor.EnIyiK` ile en yüksek benzerlik skoruna sahip `k` sonuç (gather) döndürülür.
+
+---
+
+### 2. Test ve Performans Ölçüm Sonuçları
+
+#### T1: Yük Dengesi Testi (`R=2`, 5 Düğüm, 10.000 ADD)
+`yuk ekle -n 10000 -es 8` komutu ile sisteme 10.000 kayıt eklenmiş (`9.99 sn`, `1001.5 ADD/sn`, ortalama gecikme `7.98 ms`) ve toplam $20.000$ kopyanın düğümlere dağılımı ölçülmüştür:
+
+| Düğüm | Kayıt Sayısı | Beklenen Ortalama | Sapma Oranı | Durum |
+| :--- | :---: | :---: | :---: | :---: |
+| **DUGUM 1** | 3907 | 4000 | -%2.32 | Geçti ($\pm\%20$ içi) |
+| **DUGUM 2** | 4063 | 4000 | +%1.57 | Geçti ($\pm\%20$ içi) |
+| **DUGUM 3** | 4062 | 4000 | +%1.55 | Geçti ($\pm\%20$ içi) |
+| **DUGUM 4** | 4062 | 4000 | +%1.55 | Geçti ($\pm\%20$ içi) |
+| **DUGUM 5** | 3906 | 4000 | -%2.35 | Geçti ($\pm\%20$ içi) |
+| **TOPLAM** | **10000** | — | **Maks. ±%2.35** | **Başarılı** |
+
+#### M4 (Bonus): Düğüm Sayısına Göre `ASK 10` Sorgu Performansı
+10.000 kayıt yüklü kümede `yuk sor -n 100 -k 10` komutu ile 100 ardışık `ASK 10` sorgusu çalıştırılarak aktif düğüm sayısının gecikmeye etkisi ölçülmüştür:
+
+| Aktif Düğüm Sayısı | Ortalama Süre (ms) | p50 / Medyan (ms) | p95 (ms) | Hız (ASK/sn) |
+| :--- | :---: | :---: | :---: | :---: |
+| **5 Düğüm (`5/5`)** | 2.70 | 2.55 | 3.11 | 368.5 |
+| **3 Düğüm (`3/3`)** | 1.87 | 1.77 | 2.67 | 533.4 |
+| **1 Düğüm (`1/3` geçiş)** | 11.62 | 1.56 | 2.04 | 86.0 |
+
+*Gözlem:* Scatter-gather mimarisi sayesinde tüm düğümlere paralel istek atıldığı için medyan (`p50`) sorgu gecikmesi düğüm sayısından bağımsız olarak 1.5–2.5 ms bandında kalmıştır. 1 düğüm testinde düğüm durdurma işleminin hemen ardından heartbeat süresi dolmadan gönderilen ilk sorgulardaki zaman aşımı nedeniyle ortalama değer yükselmiş, medyan gecikme ise `1.56 ms` olarak korunmuştur.
