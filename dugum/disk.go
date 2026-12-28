@@ -70,8 +70,11 @@ import (
 	"path/filepath"   // Join
 	"runtime"         // GOOS: Windows'ta dizin fsync / O_APPEND truncate farkı için
 	"sync"            // Mutex, RWMutex
+	"unsafe"          // Slice, Pointer: mmap edilmiş baytları kopyalamadan []float32 olarak okumak için
 
-	"vektordeposu/vektor" // Bayt (1536), Sonuc
+	"golang.org/x/sys/unix" // Mmap, Munmap
+
+	"vektordeposu/vektor" // Bayt (1536), Sonuc, IcCarpim, EnIyiK
 )
 
 // ─────────────────────────────────────────────────────────────── BAHA: sabitler
@@ -546,6 +549,14 @@ func (d *DiskDepo) Getir(id uint64) (string, bool, error) {
 	if d.kapali {
 		return "", false, errDepoKapali
 	}
+	return d.metinOkuKilitli(id)
+}
+
+// metinOkuKilitli, Getir'in gövdesidir; d.mu en az okuma kipinde tutulurken
+// çağrılmalıdır (kilidi kendisi almaz). Ara, kendi RLock'u altında bunu
+// doğrudan çağırarak metinleri doldurmaktadır (RWMutex iç içe RLock'u
+// desteklemediği için Getir'i tekrar çağırmak yerine bu ortak gövde kullanılır).
+func (d *DiskDepo) metinOkuKilitli(id uint64) (string, bool, error) {
 	k, ok := d.indeks[id]
 	if !ok {
 		return "", false, nil
@@ -612,24 +623,108 @@ func (d *DiskDepo) dosyalariKapat() error {
 //	                    (Getir'deki gibi) kullanılabilir.
 // ═════════════════════════════════════════════════════════════════════════════
 
+// efeIlkKapasiteKayit, eşlemenin kurulduğu ilk andaki en az kaç kayıtlık
+// olacağıdır. adayKapasite, Ara sırasında biriken aday listesinin üst
+// sınırıdır (dolunca vektor.EnIyiK ile budanır, bellek sınırsız büyümez).
+const (
+	efeIlkKapasiteKayit = 1024
+	efeAdayKapasite     = 4096
+)
+
 // mmapGuncelleLocked, vektor.dat eşlemesini d.vektorBoyut'u kapsayacak şekilde
-// hazırlamaktadır (boş dosyada mmap EINVAL verir; ayrıca ele alınmalıdır).
-// TODO(Efe): syscall.Mmap / unix.Mremap ile eşleme ve büyütme stratejisi.
+// hazırlamaktadır. d.mu YAZMA kipinde tutulurken çağrıldığı için (bkz. dosya
+// başındaki KİLİT TASARIMI) eski eşlemeyi hemen kaldırmak güvenlidir: Ara bu
+// sırada çalışamaz, Kaydet'in yavaş write+fsync kısmı ise ayrı bir kilit
+// (yazmaMu) altında olduğu için zaten bitmiştir.
+//
+// Eşleme, dosyanın GERÇEK boyutundan daha büyük (iki katına çıkan bir kapasite
+// kadar) kurulmaktadır. Linux'ta bir dosyayı kendi boyutundan büyük uzunlukta
+// mmap etmek hataya yol açmaz; yalnızca dosyanın GERÇEKTEN kapsadığı kısmın
+// ötesine dokunmak SIGBUS ile süreci öldürür. Ara, d.vektorBoyut'u geçmediği
+// için bu sınıra hiç dokunmamaktadır. Böylece her Kaydet'te değil, yalnızca
+// kapasite dolunca yeniden mmap yapılır.
+//
+// Boş depoda (d.vektorBoyut == 0) mmap(length=0) EINVAL verdiği için eşleme
+// hiç kurulmaz; Ara bu durumda döngüye hiç girmeden boş sonuç döner.
 func (d *DiskDepo) mmapGuncelleLocked() error {
+	if d.vektorBoyut == 0 {
+		return d.mmapKapatLocked() // henüz hiç kayıt yok: eşlemeye gerek yok
+	}
+	if int64(len(d.vektorMmap)) >= d.vektorBoyut {
+		return nil // mevcut eşleme zaten yeterli; yeniden mmap gerekmiyor
+	}
+	kapasite := int64(efeIlkKapasiteKayit) * vektorKayitBoyut
+	for kapasite < d.vektorBoyut {
+		kapasite *= 2 // yeterli olana kadar iki katına çıkar
+	}
+	yeni, err := unix.Mmap(int(d.vektorDosya.Fd()), 0, int(kapasite), unix.PROT_READ, unix.MAP_SHARED) // → mmap
+	if err != nil {
+		return fmt.Errorf("vektor.dat mmap edilemedi: %w", err)
+	}
+	eski := d.vektorMmap
+	d.vektorMmap = yeni
+	if eski != nil {
+		if err := unix.Munmap(eski); err != nil { // → munmap: eskisi artık kimse tarafından kullanılmıyor
+			return fmt.Errorf("eski vektor.dat eşlemesi kaldırılamadı: %w", err)
+		}
+	}
 	return nil
 }
 
-// mmapKapatLocked, eşlemeyi kaldırmaktadır.
-// TODO(Efe): d.vektorMmap != nil ise syscall.Munmap(d.vektorMmap).
+// mmapKapatLocked, eşlemeyi kaldırmaktadır. d.mu yazma kipinde tutulurken
+// çağrılmalıdır (Kapat'tan).
 func (d *DiskDepo) mmapKapatLocked() error {
+	if d.vektorMmap == nil {
+		return nil
+	}
+	eski := d.vektorMmap
 	d.vektorMmap = nil
-	return nil
+	return unix.Munmap(eski) // → munmap
 }
 
-// Ara, sorgu vektörüne en yakın k kaydı döndürmektedir.
-// TODO(Efe): d.mu.RLock(); d.vektorMmap[:d.vektorBoyut] üzerinde her 1544 baytlık
-// kaydın id'sini ve vektörünü okuyup vektor.IcCarpim ile skorlayınız; vektor.EnIyiK
-// ile ilk k'yı seçip metinleri d.indeks + d.metinDosya.ReadAt ile doldurunuz.
+// Ara, sorgu vektörüne en yakın k kaydı skor sırasıyla döndürmektedir. Bütün
+// kayıtlar mmap edilmiş vektor.dat üzerinde tek tek gezilip vektor.IcCarpim ile
+// skorlanmaktadır (brute-force); en iyi k tanesi vektor.EnIyiK ile seçilip
+// metinleri d.indeks ve d.metinDosya.ReadAt (Getir'deki gibi) ile doldurulmaktadır.
+//
+// d.mu okuma kilidiyle tutulduğu için aynı anda Kaydet'in diske yazma kısmı
+// (yazmaMu altında) sürebilmektedir; yalnızca Kaydet'in kısa indeks/mmap
+// güncelleme anıyla (yazma kilidi) çakışmamaktadır.
 func (d *DiskDepo) Ara(sorgu []float32, k int) ([]vektor.Sonuc, error) {
-	return nil, ErrYapilmadi
+	if len(sorgu) != vektor.Boyut {
+		return nil, vektor.ErrBoyut
+	}
+	if k <= 0 {
+		return nil, nil
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.kapali {
+		return nil, errDepoKapali
+	}
+
+	n := int(d.vektorBoyut / vektorKayitBoyut)
+	adaylar := make([]vektor.Sonuc, 0, min(efeAdayKapasite, max(2*k, 16)))
+	for i := 0; i < n; i++ {
+		r := d.vektorMmap[i*vektorKayitBoyut : (i+1)*vektorKayitBoyut]
+		// Kopyalamadan []float32 olarak bakılır: kayıt konumu 8'in katı olduğu için
+		// hizalıdır, x86-64/ARM64 little-endian olduğu için biçim de aynıdır.
+		v := unsafe.Slice((*float32)(unsafe.Pointer(&r[8])), vektor.Boyut)
+		if len(adaylar) == cap(adaylar) {
+			adaylar = vektor.EnIyiK(adaylar, k) // dolunca yalnızca en iyi k aday kalır
+		}
+		adaylar = append(adaylar, vektor.Sonuc{
+			ID:   binary.LittleEndian.Uint64(r),
+			Skor: vektor.IcCarpim(sorgu, v),
+		})
+	}
+	sonuc := vektor.EnIyiK(adaylar, k)
+	for i := range sonuc {
+		m, _, err := d.metinOkuKilitli(sonuc[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		sonuc[i].Metin = m
+	}
+	return sonuc, nil
 }
