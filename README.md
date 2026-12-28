@@ -287,3 +287,81 @@ protoc --go_out=. --go_opt=module=vektordeposu --go-grpc_out=. --go-grpc_opt=mod
 ```
 
 Değişikliğin gerekçesi README'nize yazılmalıdır.
+
+
+## 9. Görev A3: mmap ile Arama (Efe)
+
+`dugum/disk.go` içindeki `DiskDepo.Ara` fonksiyonu, `vektor.dat` dosyasını
+`mmap` ile sürecin adres alanına eşleyip, vektörleri diskten kopyalamadan
+doğrudan bellek üzerinden taramaktadır.
+
+### Tasarım kararları
+
+**Eşlemenin büyütülmesi.** Her `Kaydet` çağrısında dosyayı yeniden eşlemek
+yerine, mevcut kayıt sayısının üstünde bir kapasite (1024 kayıttan başlayıp
+ihtiyaç oldukça ikiye katlanarak) `mmap` edilmektedir. Linux, dosyanın o anki
+boyutundan büyük bir alanı eşlemeye izin vermektedir; yazılmamış sayfalara
+erişilmediği sürece (tarama her zaman bilinen `vektorBoyut` kadar
+ilerlemektedir) bir sorun oluşmamaktadır. Bu sayede `mmap`/`munmap` çağrıları
+yüz binlerce kayıtta bile sadece birkaç kez yapılmaktadır.
+
+**Eşzamanlılık.** `Ara`, `d.mu.RLock()` altında çalışmaktadır; aynı anda
+birden çok arama paralel yürütülebilmektedir. `Kaydet` ise yavaş disk
+yazma+fsync işini kilit DIŞINDA yapmakta, sadece indeks ve `vektorMmap`
+alanını güncellerken kısaca `d.mu.Lock()` almaktadır. Eski eşleme yalnızca
+yazma kilidi alınmışken kaldırılmaktadır (`mmapKapatLocked`/
+`mmapGuncelleLocked`), bu yüzden bir arama ortasındayken eşleme asla
+kaldırılmamaktadır — okuyucu ile yazıcı birbirini kısa bir an dışında
+bloklamamaktadır.
+
+**Puanlama.** Vektörler `vektor.Coz` ile birim vektöre normalize edilerek
+saklandığından, iç çarpım (`vektor.IcCarpim`) kosinüs benzerliğine eşittir;
+ayrıca bir normalizasyon adımına gerek yoktur. Her kayıt `unsafe.Slice` ile
+sıfır kopyalama ile `[]float32`'ye çevrilmektedir.
+
+### M1: read ile mmap karşılaştırması
+
+1.000.000 kayıt (~1,5 GB) üzerinde, `ASK 10` için `DiskDepo.Ara` (mmap) ile
+dosyayı belleğe kopyalayıp tarayan bir "read" yöntemi karşılaştırılmıştır
+(5 tekrar, sıcak ve soğuk önbellek, `posix_fadvise(DONTNEED)` ile önbellek
+boşaltılarak). Test makinesi: 12. Nesil Intel Core i7-12700H, 20 mantıksal
+çekirdek, WSL2 üzerinde Docker.
+
+| Önbellek | Yöntem | Ortalama (ms) | En az – en çok (ms) | Çekirdek CPU (ms) | Minor fault | Major fault |
+|---|---|---|---|---|---|---|
+| sıcak | read | 1057 | 930 – 1402 | 522 | 377096 | 0 |
+| sıcak | mmap (DiskDepo.Ara) | 228 | 215 – 236 | 6 | 2935 | 0 |
+| soğuk | read | 1010 | 967 – 1144 | 456 | 377006 | 0 |
+| soğuk | mmap (DiskDepo.Ara) | 228 | 214 – 244 | 4 | 2622 | 0 |
+
+mmap yöntemi yaklaşık 4,6 kat daha hızlı çalışmaktadır. Sıcak ve soğuk
+önbellek arasında fark çıkmamasının nedeni, Linux'un `vektor.dat` dosyasını
+sıralı okuma sırasında zaten önden okuyarak (readahead) önbelleğe
+almasıdır. read yönteminde çekirdek CPU süresi ve minor fault sayısı çok
+yüksektir, çünkü her sayfa kullanıcı alanına kopyalanmaktadır; mmap
+yönteminde ise sayfalar zaten eşlenmiş olduğundan kopyalama
+gerekmemektedir.
+
+Testi yeniden çalıştırmak için:
+
+```bash
+M1_KLASOR=/tmp/m1veri go test -count=1 -run TestM1 -v ./dugum
+```
+
+### T5: 1.000.000 kayıtla ASK 10 (2 saniye sınırı)
+
+Tek düğümlü gerçek bir küme üzerinde (`DUGUM_SAYISI=1`, `DEPO=disk`,
+`EMBEDDER=sahte-embedder`), 1.000.000 kayıt `AcDiskDepo`'nun kurtarma
+yoluyla okuyacağı biçimde doğrudan diske yazılarak (ödev metninde T5 için
+yükleme yönteminin serbest bırakılmış olmasından yararlanılarak, yavaş
+`Kaydet`+fsync yolunun ~28 dakika sürecek olması atlanmıştır) kümeye
+sunulmuş, ardından `cmd/yuk sor -n 10 -k 10` ile 10 gerçek `ASK 10` isteği
+gönderilmiştir:
+
+```
+Gecikme (ms): ort 240.56  p50 239.55  p95 307.03  p99 307.03  en çok 307.03
+RESULTS cevap veren 1/1  10
+```
+
+Ortalama 240,56 ms, en kötü durumda 307,03 ms — 2 saniyelik sınırın oldukça
+altındadır.
