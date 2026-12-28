@@ -344,13 +344,7 @@ func TestDiskKapat(t *testing.T) {
 	}
 }
 
-func TestDiskAraIskelet(t *testing.T) {
-	d := depoAc(t, t.TempDir())
-	defer kapat(t, d)
-	if _, err := d.Ara(make([]float32, vektor.Boyut), 5); err != ErrYapilmadi {
-		t.Fatalf("Ara henüz Efe tarafından yazılmadı; ErrYapilmadi bekleniyordu, %v geldi", err)
-	}
-}
+// TestDiskAraIskelet kaldırıldı: Ara artık Efe tarafından yazıldı, bkz. dugum/disk_ara_test.go
 
 // ─────────────────────────────────────────────────────────────── çökme kurtarma
 
